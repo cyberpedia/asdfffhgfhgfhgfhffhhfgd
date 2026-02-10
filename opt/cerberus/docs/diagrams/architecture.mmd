@@ -1,0 +1,12 @@
+flowchart LR
+  U[Players/Admins] --> CF[Cloudflare]
+  CF --> T[Traefik]
+  T --> FE[Frontend Next.js]
+  T --> BE[Backend FastAPI]
+  T --> RT[Realtime Socket.io]
+  BE --> PG[(Postgres)]
+  BE --> R[(Redis)]
+  BE --> M[(MinIO)]
+  RT --> R
+  O[Orchestrator] --> C[Challenge Sandboxes]
+  O --> BE

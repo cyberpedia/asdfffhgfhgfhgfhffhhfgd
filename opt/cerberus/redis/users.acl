@@ -1,0 +1,2 @@
+user default off
+user cerberus-app on >replace-with-strong-app-password ~* +@read +@write +@set -@dangerous -@admin -CONFIG -FLUSHALL -FLUSHDB -KEYS

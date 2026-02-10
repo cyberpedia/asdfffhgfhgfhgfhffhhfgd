@@ -1,0 +1,44 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: 0 0% 99%;
+  --fg: 0 0% 9%;
+  --color-primary: #ff5f00;
+  --color-text-muted: #6b7280;
+  --color-surface-elevated: #111827;
+}
+
+.dark {
+  --bg: 0 0% 8%;
+  --fg: 0 0% 96%;
+  --color-text-muted: #9ca3af;
+  --color-surface-elevated: #0b0d12;
+}
+
+body {
+  @apply bg-bg text-fg antialiased;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, Liberation Mono, monospace;
+}
+
+.brutal-card {
+  @apply border-2 border-black dark:border-white rounded-none shadow-[8px_8px_0px_0px_#ff5f00] p-4;
+}
+
+@keyframes pulse-subtle {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.82; }
+}
+
+.animate-pulse-subtle {
+  animation: pulse-subtle 1.8s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

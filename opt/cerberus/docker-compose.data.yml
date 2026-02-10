@@ -1,0 +1,230 @@
+version: "3.9"
+
+services:
+  cert-init:
+    image: alpine:3.20
+    container_name: cerberus-cert-init
+    command: >
+      sh -c '
+      set -e;
+      apk add --no-cache openssl;
+      mkdir -p /certs/ca /certs/postgres /certs/redis /certs/minio;
+      if [ ! -f /certs/ca/ca.key ]; then
+        openssl genrsa -out /certs/ca/ca.key 4096;
+        openssl req -x509 -new -nodes -key /certs/ca/ca.key -sha256 -days 3650 -subj "/CN=Cerberus-CA" -out /certs/ca/ca.crt;
+      fi;
+      for svc in postgres redis minio; do
+        if [ ! -f /certs/$svc/server.key ]; then
+          openssl genrsa -out /certs/$svc/server.key 2048;
+          openssl req -new -key /certs/$svc/server.key -subj "/CN=$svc" -out /certs/$svc/server.csr;
+          openssl x509 -req -in /certs/$svc/server.csr -CA /certs/ca/ca.crt -CAkey /certs/ca/ca.key -CAcreateserial -out /certs/$svc/server.crt -days 825 -sha256;
+          chmod 600 /certs/$svc/server.key;
+        fi;
+      done'
+    volumes:
+      - ./certs:/certs
+
+  postgres-primary:
+    image: timescale/timescaledb:2.15.3-pg16
+    container_name: cerberus-postgres-primary
+    restart: unless-stopped
+    depends_on:
+      - cert-init
+    environment:
+      POSTGRES_DB: cerberus
+      POSTGRES_USER: cerberus_admin
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in env}
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256 --auth-local=scram-sha-256"
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command: >
+      postgres
+      -c ssl=on
+      -c ssl_cert_file=/certs/postgres/server.crt
+      -c ssl_key_file=/certs/postgres/server.key
+      -c ssl_ca_file=/certs/ca/ca.crt
+      -c hba_file=/etc/postgresql/pg_hba.conf
+      -c password_encryption=scram-sha-256
+      -c shared_buffers=${PG_SHARED_BUFFERS:-2GB}
+      -c effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-6GB}
+      -c wal_level=replica
+      -c archive_mode=on
+      -c archive_command='wal-g wal-push %p'
+      -c max_wal_senders=10
+      -c max_replication_slots=10
+    volumes:
+      - pg_primary_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d
+      - ./postgres/conf/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
+      - ./certs:/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cerberus_admin -d cerberus"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  postgres-replica:
+    image: timescale/timescaledb:2.15.3-pg16
+    container_name: cerberus-postgres-replica
+    restart: unless-stopped
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in env}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set in env}
+    entrypoint: ["/bin/bash", "-c"]
+    command: >
+      'if [ ! -s /var/lib/postgresql/data/PG_VERSION ]; then
+         pg_basebackup -h postgres-primary -D /var/lib/postgresql/data -U cerberus_admin -Fp -Xs -P -R;
+       fi;
+       postgres -c hot_standby=on -c primary_conninfo="host=postgres-primary user=cerberus_admin password=${POSTGRES_PASSWORD} sslmode=require sslrootcert=/certs/ca/ca.crt"'
+    volumes:
+      - pg_replica_data:/var/lib/postgresql/data
+      - ./certs:/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cerberus_admin"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  pgbouncer:
+    image: edoburu/pgbouncer:1.22.1
+    container_name: cerberus-pgbouncer
+    restart: unless-stopped
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+    environment:
+      DB_USER: cerberus_admin
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?set in env}
+      DB_HOST: postgres-primary
+      DB_NAME: cerberus
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: 500
+      DEFAULT_POOL_SIZE: 50
+      SERVER_TLS_SSLMODE: require
+    ports:
+      - "6432:5432"
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: cerberus-redis
+    restart: unless-stopped
+    depends_on:
+      - cert-init
+      redis-acl-init:
+        condition: service_completed_successfully
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set in env}
+      REDIS_APP_PASSWORD: ${REDIS_APP_PASSWORD:?set in env}
+    volumes:
+      - redis_data:/data
+      - ./redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ./redis/users.acl:/usr/local/etc/redis/users.acl
+      - ./certs:/certs:ro
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --tls --cacert /certs/ca/ca.crt -a ${REDIS_PASSWORD} ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis-acl-init:
+    image: alpine:3.20
+    container_name: cerberus-redis-acl-init
+    command: >
+      sh -c 'mkdir -p /redis &&
+      cat > /redis/users.acl <<ACL
+      user default off
+      user cerberus-app on >${REDIS_APP_PASSWORD} ~* +@read +@write +@set -@dangerous -@admin -CONFIG -FLUSHALL -FLUSHDB -KEYS
+      ACL'
+    environment:
+      REDIS_APP_PASSWORD: ${REDIS_APP_PASSWORD:?set in env}
+    volumes:
+      - ./redis:/redis
+
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-01-20T14-49-07Z
+    container_name: cerberus-minio
+    restart: unless-stopped
+    depends_on:
+      - cert-init
+    entrypoint: ["/bin/sh", "/opt/cerberus/minio/docker-entrypoint.sh"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set in env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set in env}
+      MINIO_KMS_SECRET_KEY: "${MINIO_KMS_SECRET_KEY:-cerberus-default-key:changeme-32-byte-minimum-secret}"
+    volumes:
+      - minio_data:/data
+      - ./minio:/opt/cerberus/minio
+      - ./certs:/certs:ro
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -kf https://localhost:9000/minio/health/live >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  minio-init:
+    image: quay.io/minio/mc:RELEASE.2025-01-17T23-25-50Z
+    container_name: cerberus-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c '
+      mc alias set local https://minio:9000 ${MINIO_ROOT_USER} ${MINIO_ROOT_PASSWORD} --insecure;
+      mc mb --ignore-existing local/postgres-wal;
+      mc mb --ignore-existing local/postgres-backups;
+      mc admin info local --insecure'
+
+  backup-manager:
+    image: python:3.12-slim
+    container_name: cerberus-backup-manager
+    restart: unless-stopped
+    depends_on:
+      postgres-primary:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set in env}
+      WALG_S3_PREFIX: s3://postgres-wal
+      AWS_ENDPOINT: https://minio:9000
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:?set in env}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set in env}
+      WAL_RETENTION_DAYS: ${WAL_RETENTION_DAYS:-30}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
+    volumes:
+      - ./scripts/backup-wal.py:/opt/cerberus/scripts/backup-wal.py:ro
+      - ./certs:/certs:ro
+    entrypoint: ["python", "/opt/cerberus/scripts/backup-wal.py", "scheduler"]
+
+  failover-agent:
+    image: postgres:16
+    container_name: cerberus-failover-agent
+    restart: unless-stopped
+    depends_on:
+      postgres-replica:
+        condition: service_healthy
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD:?set in env}
+    entrypoint: ["/bin/bash", "-c"]
+    command: >
+      'while true; do
+         if ! pg_isready -h postgres-primary -U cerberus_admin >/dev/null 2>&1; then
+           echo "Primary unavailable; promoting replica";
+           psql -h postgres-replica -U cerberus_admin -d postgres -c "SELECT pg_promote(true, 60);" || true;
+         fi;
+         df -h / | awk "NR==2{gsub(/%/,\"\",\$5); if (\$5>80) print \"disk usage warning: \"\$5\"%\"}";
+         sleep 30;
+       done'
+
+volumes:
+  pg_primary_data:
+  pg_replica_data:
+  redis_data:
+  minio_data:

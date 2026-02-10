@@ -1,0 +1,11 @@
+cerberus: {
+  users -> cloudflare -> traefik
+  traefik -> frontend
+  traefik -> backend
+  traefik -> realtime
+  backend -> postgres
+  backend -> redis
+  backend -> minio
+  orchestrator -> backend
+  orchestrator -> sandboxes
+}
