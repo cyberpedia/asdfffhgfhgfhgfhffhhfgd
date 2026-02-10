@@ -1,0 +1,175 @@
+version: "3.9"
+
+networks:
+  edge:
+  internal:
+
+volumes:
+  traefik_letsencrypt:
+  pg_primary_data:
+  pg_replica_data:
+  redis_data:
+  minio_data_1:
+  minio_data_2:
+  minio_data_3:
+  minio_data_4:
+
+services:
+  traefik:
+    image: traefik:v3.1
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.le.acme.tlschallenge=true
+      - --certificatesresolvers.le.acme.email=${LE_EMAIL}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --api.dashboard=true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - traefik_letsencrypt:/letsencrypt
+    networks: [edge, internal]
+
+  backend:
+    image: ghcr.io/cerberus/backend:${BACKEND_TAG:-latest}
+    deploy:
+      replicas: 3
+      restart_policy:
+        condition: on-failure
+      update_config:
+        order: start-first
+        parallelism: 1
+    environment:
+      CERBERUS_DATABASE_URL: postgresql+asyncpg://cerberus:${POSTGRES_PASSWORD}@postgres-primary:5432/cerberus
+      CERBERUS_REDIS_URL: redis://redis:6379/0
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.backend.rule=Host(`${BACKEND_HOST}`)
+      - traefik.http.routers.backend.entrypoints=websecure
+      - traefik.http.routers.backend.tls.certresolver=le
+      - traefik.http.services.backend.loadbalancer.server.port=8000
+      - traefik.http.services.backend.loadbalancer.sticky.cookie=true
+    depends_on:
+      - postgres-primary
+      - redis
+    networks: [edge, internal]
+
+  frontend:
+    image: ghcr.io/cerberus/frontend:${FRONTEND_TAG:-latest}
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: https://${BACKEND_HOST}
+      NEXT_PUBLIC_REQUEST_SIGNING_KEY: ${REQUEST_SIGNING_KEY}
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.frontend.rule=Host(`${FRONTEND_HOST}`)
+      - traefik.http.routers.frontend.entrypoints=websecure
+      - traefik.http.routers.frontend.tls.certresolver=le
+      - traefik.http.services.frontend.loadbalancer.server.port=3000
+    depends_on:
+      - backend
+    networks: [edge, internal]
+
+  realtime:
+    image: ghcr.io/cerberus/realtime:${REALTIME_TAG:-latest}
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      CERBERUS_JWT_SECRET: ${JWT_SECRET}
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.realtime.rule=Host(`${REALTIME_HOST}`)
+      - traefik.http.routers.realtime.entrypoints=websecure
+      - traefik.http.routers.realtime.tls.certresolver=le
+      - traefik.http.services.realtime.loadbalancer.server.port=7300
+      - traefik.http.services.realtime.loadbalancer.sticky.cookie=true
+    depends_on:
+      - redis
+    networks: [edge, internal]
+
+  postgres-primary:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: cerberus
+      POSTGRES_USER: cerberus
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pg_primary_data:/var/lib/postgresql/data
+    networks: [internal]
+
+  postgres-replica:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pg_replica_data:/var/lib/postgresql/data
+    depends_on:
+      - postgres-primary
+    networks: [internal]
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks: [internal]
+
+  redis-sentinel:
+    image: redis:7-alpine
+    command: ["redis-sentinel", "/etc/redis/sentinel.conf"]
+    configs:
+      - source: redis_sentinel_conf
+        target: /etc/redis/sentinel.conf
+    depends_on:
+      - redis
+    networks: [internal]
+
+  minio1:
+    image: quay.io/minio/minio:RELEASE.2025-01-20T14-49-07Z
+    command: server http://minio{1...4}/data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data_1:/data
+    networks: [internal]
+
+  minio2:
+    image: quay.io/minio/minio:RELEASE.2025-01-20T14-49-07Z
+    command: server http://minio{1...4}/data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data_2:/data
+    networks: [internal]
+
+  minio3:
+    image: quay.io/minio/minio:RELEASE.2025-01-20T14-49-07Z
+    command: server http://minio{1...4}/data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data_3:/data
+    networks: [internal]
+
+  minio4:
+    image: quay.io/minio/minio:RELEASE.2025-01-20T14-49-07Z
+    command: server http://minio{1...4}/data --console-address :9001
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    volumes:
+      - minio_data_4:/data
+    networks: [internal]
+
+configs:
+  redis_sentinel_conf:
+    content: |
+      port 26379
+      sentinel monitor mymaster redis 6379 2
+      sentinel down-after-milliseconds mymaster 5000
+      sentinel failover-timeout mymaster 60000

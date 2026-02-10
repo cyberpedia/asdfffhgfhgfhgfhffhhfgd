@@ -1,0 +1,18 @@
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: cerberus-challenge-egress-deny
+spec:
+  endpointSelector:
+    matchLabels:
+      cerberus.role: challenge
+  egressDeny:
+    - toCIDR:
+        - 0.0.0.0/0
+  egress:
+    - toPorts:
+        - ports:
+            - port: "53"
+              protocol: UDP
+      toEntities:
+        - kube-dns

@@ -1,0 +1,15 @@
+version: "3.9"
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    command: ["-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    ports:
+      - "8000:8000"
+    environment:
+      CERBERUS_ALLOWED_ORIGINS: '["https://cerberus.local"]'
+      CERBERUS_DATABASE_URL: postgresql+asyncpg://cerberus_admin:cerberus@postgres-primary:5432/cerberus
+      CERBERUS_REDIS_URL: redis://redis:6379/0
+    volumes:
+      - ./app:/app/app

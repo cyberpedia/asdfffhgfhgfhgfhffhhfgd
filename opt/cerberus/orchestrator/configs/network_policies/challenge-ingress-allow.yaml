@@ -1,0 +1,13 @@
+apiVersion: projectcalico.org/v3
+kind: NetworkPolicy
+metadata:
+  name: cerberus-challenge-ingress
+spec:
+  selector: cerberus_role == 'challenge'
+  ingress:
+    - action: Allow
+      source:
+        selector: cerberus_role == 'gateway'
+  egress:
+    - action: Deny
+      destination: {}

@@ -1,0 +1,35 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: patroni-postgres
+  namespace: cerberus
+spec:
+  serviceName: patroni-postgres
+  replicas: 3
+  selector:
+    matchLabels:
+      app: patroni-postgres
+  template:
+    metadata:
+      labels:
+        app: patroni-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: ghcr.io/zalando/patroni:3.3.0
+          ports:
+            - containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: cerberus-secrets
+          volumeMounts:
+            - name: pgdata
+              mountPath: /home/postgres/pgdata
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 100Gi
